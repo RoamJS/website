@@ -1,0 +1,109 @@
+name: Publish RoamJS extension
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Extension slug in the RoamJS release URL
+        type: string
+        required: true
+      branch:
+        description: Optional URL-safe branch slug for a preview
+        type: string
+        default: ""
+      build-command:
+        description: Command that builds the Roam developer-extension bundle
+        type: string
+        default: npm run build:roam
+      artifact-directory:
+        description: Directory that contains the built Roam developer-extension files
+        type: string
+        default: dist
+    secrets:
+      blob-token:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roamjs-release-${{ inputs.app }}-${{ inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Build extension
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          npm ci
+          bash -e -o pipefail -c "$BUILD_COMMAND"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: roamjs-extension
+          path: |
+            ${{ inputs.artifact-directory }}/extension.js
+            ${{ inputs.artifact-directory }}/README.md
+            ${{ inputs.artifact-directory }}/extension.css
+            ${{ inputs.artifact-directory }}/CHANGELOG.md
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check publication target
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ inputs.branch }}
+        run: |
+          if [[ -z "$RELEASE_BRANCH" ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Stable releases must build main. Pass a branch slug for a preview."
+              exit 1
+            fi
+            main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+              echo "::notice::Skipped a superseded main build."
+              exit 0
+            fi
+          fi
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+      - name: Check out the publisher at the called workflow revision
+        if: steps.target.outputs.current == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - if: steps.target.outputs.current == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install publisher dependencies
+        if: steps.target.outputs.current == 'true'
+        run: npm ci --ignore-scripts --prefix .github/extension-release
+      - if: steps.target.outputs.current == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: roamjs-extension
+          path: ${{ runner.temp }}/roamjs-extension
+      - name: Publish extension
+        if: steps.target.outputs.current == 'true'
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.blob-token }}
+          RELEASE_APP: ${{ inputs.app }}
+          RELEASE_BRANCH: ${{ inputs.branch }}
+          RELEASE_DIRECTORY: ${{ runner.temp }}/roamjs-extension
+        run: node .github/extension-release/publish.mjs
